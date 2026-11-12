@@ -75,6 +75,9 @@ def create_fsdp_parallel_state(args: Namespace) -> ParallelState:
             rank=rank,
             size=world_size,
             group=dp_mesh.get_group(),
+            # the DP group spans the world; PaddedRows normalizes the advantage values, which stay on the host,
+            # over this gloo group
+            gloo_group=get_gloo_group(),
         ),
         intra_dp_cp=GroupInfo(
             rank=rank,
