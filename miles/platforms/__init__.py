@@ -71,8 +71,8 @@ class Platform:
         return tensor
 
     def spmd_safe(self, fn: Callable) -> Callable:
-        """`fn` for code that issues the same ops and collectives, with the same shapes, on every rank; a platform
-        that otherwise isolates each collective in a program of its own may compile them with the code around them."""
+        """Lets the platform compile the collectives in `fn` with the code around them. Only for code that issues
+        the same ops, collectives and shapes on every rank."""
         return fn
 
 
