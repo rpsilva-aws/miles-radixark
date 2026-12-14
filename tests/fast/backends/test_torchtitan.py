@@ -217,8 +217,9 @@ def test_tpu_expert_parallelism_spans_every_trainer_rank(monkeypatch, on_tpu):
 def test_moe_capacity_factor_needs_the_static_shape_ep_dispatcher(monkeypatch, on_tpu):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
     validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4, titan_moe_capacity_factor=2.0))
-    with pytest.raises(ValueError, match="expected > 0"):
-        validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4, titan_moe_capacity_factor=0.0))
+    for bad in (0.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="expected a finite value > 0"):
+            validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4, titan_moe_capacity_factor=bad))
     with pytest.raises(ValueError, match="static-shape EP dispatcher"):
         validate_torchtitan_args(_tpu_args(titan_moe_capacity_factor=2.0))
     monkeypatch.setattr(platforms.current_platform, "dynamic_shapes", True)
@@ -1523,13 +1524,15 @@ def test_the_fsdp_reduce_dtype_reaches_torchtitans_training_config(monkeypatch, 
 
 
 @pytest.mark.parametrize("tpu", [False, True])
-def test_adamw_is_fused_unless_the_platform_cannot(request, tpu):
+@pytest.mark.parametrize("steps_on_host", [False, True])
+def test_adamw_is_fused_unless_the_platform_device_cannot(request, tpu, steps_on_host):
     from miles.backends.torchtitan_utils.config import _optim_config
 
     if tpu:
         request.getfixturevalue("on_tpu")
-    (adamw,) = _optim_config(_config_args()).optimizer.optimizers
-    assert (adamw.fused, adamw.foreach) == ((False, True) if tpu else (True, False))
+    (adamw,) = _optim_config(_config_args(), steps_on_host=steps_on_host).optimizer.optimizers
+    foreach = tpu and not steps_on_host
+    assert (adamw.fused, adamw.foreach) == (not foreach, foreach)
 
 
 def test_titan_fp8_recipe_validates_choices_and_platform(monkeypatch, request):
