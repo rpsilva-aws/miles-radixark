@@ -4,6 +4,7 @@ from argparse import Namespace
 from concurrent.futures import Future
 from typing import Any
 
+import httpx
 import pytest
 
 from miles.backends.training_utils.weight_update.rollout_cell_updater import (
@@ -239,3 +240,58 @@ class TestFaultToleranceDisabled:
 
         assert future.done()
         assert not updater.is_errored
+
+
+class _RefusingApiClient:
+    """An engine that answers a request with an HTTP 400, as SGLangApiClient raises it."""
+
+    def __init__(self, answer: str) -> None:
+        self._answer = answer
+
+    def __getattr__(self, name: str):
+        async def method(**kwargs: Any) -> Any:
+            request = httpx.Request("POST", f"http://engine/{name}")
+            raise httpx.HTTPStatusError(
+                self._answer, request=request, response=httpx.Response(400, request=request, text=self._answer)
+            )
+
+        return method
+
+
+_SESSION_OPEN_ANSWER = "a weight-update session is already open; call end_weight_update() first"
+
+
+class TestBeginMeetsAnOpenSession:
+    """The engine's bare 400 on a begin that meets an open session says neither where it comes from nor what to do."""
+
+    def test_the_error_names_the_cell_says_what_to_do_and_keeps_the_engines_answer(self) -> None:
+        updater = _make_updater(_RefusingApiClient(_SESSION_OPEN_ANSWER), cell_id="cell-7")
+
+        assert updater.submit_client_call("begin_weight_update", selector="all").result(timeout=10) is None
+
+        error = str(updater._error)
+        assert error.startswith("rollout cell cell-7: this sync met a weight-update session that it did not open")
+        assert "restart the engine" in error and _SESSION_OPEN_ANSWER in error
+
+    def test_without_fault_tolerance_the_error_reaches_the_caller(self) -> None:
+        args = _args()
+        args.ft_components = []
+        updater = _RolloutCellUpdater(args=args, cell_id="cell-7", api_client=_RefusingApiClient(_SESSION_OPEN_ANSWER))
+
+        with pytest.raises(RuntimeError, match="cell-7: this sync met a weight-update session.*restart the engine"):
+            updater.submit_client_call("begin_weight_update", selector="all").result(timeout=10)
+
+    def test_another_refusal_of_the_begin_keeps_the_engines_error(self) -> None:
+        """Any other refusal is the engine's to explain."""
+        updater = _make_updater(_RefusingApiClient("selector 'draft' matches no runner"))
+
+        updater.submit_client_call("begin_weight_update", selector="draft").result(timeout=10)
+
+        assert isinstance(updater._error, httpx.HTTPStatusError)
+
+    def test_the_same_answer_to_another_request_keeps_the_engines_error(self) -> None:
+        updater = _make_updater(_RefusingApiClient(_SESSION_OPEN_ANSWER))
+
+        updater.submit_client_call("end_weight_update").result(timeout=10)
+
+        assert isinstance(updater._error, httpx.HTTPStatusError)

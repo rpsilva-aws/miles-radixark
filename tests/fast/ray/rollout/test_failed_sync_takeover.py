@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import httpx
 import pytest
 from tests.fast.backends.training_utils.weight_update.test_dist_weight_update_lifecycle import (
     _make_driver,
@@ -174,7 +173,7 @@ async def test_a_new_run_leaves_engines_with_a_session_a_dead_trainer_left_open_
         await cell.tick()
 
     await controller.start_update_weights()
-    with pytest.raises(httpx.HTTPStatusError, match="a weight-update session is already open"):
+    with pytest.raises(RuntimeError, match="met a weight-update session that it did not open.*restart the engine"):
         _run(_make_driver(engines), weight_version=1)
     await controller.abort_update_weights()
 

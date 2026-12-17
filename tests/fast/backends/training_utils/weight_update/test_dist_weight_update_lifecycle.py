@@ -433,6 +433,31 @@ def _make_driver(
     return updater
 
 
+class TestASessionAFailedSyncLeftOpen:
+    """A sync that fails after its begin sends no end_weight_update, so the engine refuses the next begin."""
+
+    @pytest.mark.parametrize("weight_update_ft", [True, False], ids=["weight-update-ft", "no-ft"])
+    def test_the_next_sync_fails_closed_and_says_what_to_do(self, weight_update_ft: bool) -> None:
+        log: list[tuple[int, str]] = []
+        engines = _make_session_engines(log)
+        with pytest.raises(RuntimeError, match="the bucket write failed"):
+            _run(_make_driver(engines, bucket_fault=[1]), weight_version=1)
+        assert all((engine.paused, engine.session_open, engine.version) == (True, True, "0") for engine in engines)
+        log.clear()
+        driver = _make_driver(engines, weight_update_ft=weight_update_ft)
+
+        if weight_update_ft:
+            assert _run(driver, weight_version=2) is True
+            errors = [str(cell._error) for cell in driver.protocol.cell_updaters_of_cell_id.values()]
+            assert all("did not open" in error and "restart the engine" in error for error in errors)
+        else:
+            with pytest.raises(RuntimeError, match="cell-0: this sync met a weight-update session that it did not"):
+                _run(driver, weight_version=2)
+
+        assert "end_weight_update" not in [name for _, name in log]
+        assert all((engine.paused, engine.session_open, engine.version) == (True, True, "0") for engine in engines)
+
+
 @pytest.mark.parametrize(
     "base_algorithm, group_algorithm, selector", [("EAGLE", None, "target"), (None, "EAGLE", "all")]
 )
