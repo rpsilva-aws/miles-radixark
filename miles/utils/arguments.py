@@ -1340,7 +1340,7 @@ def _validate_rollout_routing_replay_forcing(args) -> None:
 
 def miles_validate_args(args):
     from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
-    from miles.backends.training_utils.weight_update.session import weight_update_selector
+    from miles.backends.training_utils.weight_update.selector import weight_update_selector
 
     if args.custom_config_path:
         logger.warning("--custom-config-path is deprecated; use the custom function's declared CLI arguments instead.")

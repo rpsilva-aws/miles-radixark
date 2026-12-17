@@ -24,6 +24,7 @@ from miles.backends.training_utils.weight_update.conn_status import ConnStatusMa
 from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol
 from miles.backends.training_utils.weight_update.receiver_pool import ReceiverPools
 from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
+from miles.backends.training_utils.weight_update.selector import weight_update_selector
 from miles.backends.training_utils.weight_update.session import (
     begin_weight_update,
     end_weight_update,
@@ -31,7 +32,6 @@ from miles.backends.training_utils.weight_update.session import (
     maybe_resume_engines,
     register_lora_adapter,
     set_weight_version,
-    weight_update_selector,
 )
 from miles.backends.training_utils.weight_update.utils import record_lora_checksums
 from miles.backends.training_utils.weight_update.weights_export import (

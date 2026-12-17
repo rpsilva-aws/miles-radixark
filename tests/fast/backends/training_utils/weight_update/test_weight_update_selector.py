@@ -7,7 +7,8 @@ register_cpu_ci(est_time=10, suite="stage-b-cpu", labels=["weight-update"])
 import pytest
 
 from miles.backends.sglang_utils.sglang_config import SglangConfig
-from miles.backends.training_utils.weight_update.session import weight_update_selector
+from miles.backends.training_utils.weight_update import session
+from miles.backends.training_utils.weight_update.selector import weight_update_selector
 from miles.utils.args.runtime import TrainerConfig
 
 
@@ -37,3 +38,8 @@ def test_a_draft_is_synced_only_when_the_trainer_trains_mtp_layers(
         )
         == selector
     )
+
+
+def test_the_old_import_path_gives_the_same_function() -> None:
+    """The function lived in session.py before it moved to selector.py; an import from there keeps working."""
+    assert session.weight_update_selector is weight_update_selector
