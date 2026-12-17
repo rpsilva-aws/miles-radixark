@@ -23,6 +23,7 @@ from miles.backends.torchtitan_utils import parallel as tp
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
 from miles.backends.torchtitan_utils.arguments import validate_torchtitan_args
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement, checkpoint_towers
+from miles.platforms.neuron import NeuronPlatform
 from miles.platforms.xpu import XpuPlatform
 from miles.utils.arguments import parse_args_and_get_parser
 from miles.utils.hf_utils.weight_mapping import HfWeightMapping
@@ -327,6 +328,35 @@ def test_xpu_validation_ignores_the_static_shape_limits(monkeypatch, on_xpu):
             expert_model_parallel_size=2,
         )
     )
+
+
+@pytest.fixture
+def on_neuron(monkeypatch):
+    """The process platform takes NeuronPlatform's facts."""
+    for fact in (*_PLATFORM_FACTS, "device_type", "grouped_mm", "tensor_parallel", "gather_backward"):
+        monkeypatch.setattr(platforms.current_platform, fact, getattr(NeuronPlatform, fact))
+
+
+@pytest.mark.parametrize("mode", ["broadcast", "disk-delta"])
+def test_neuron_weights_reach_disaggregated_engines_by_broadcast_or_disk_delta(monkeypatch, on_neuron, mode):
+    """broadcast sends host tensors over the gloo weight-sync group; disk-delta goes through a checkpoint on disk."""
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    validate_torchtitan_args(_args(update_weight_transfer_mode=mode))
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        dict(update_weight_transfer_mode="broadcast_packed"),
+        dict(update_weight_transfer_mode="p2p"),
+        dict(update_weight_transfer_mode="ici"),
+        dict(colocate=True),
+    ],
+)
+def test_neuron_refuses_the_other_weight_sync_modes(monkeypatch, on_neuron, unsupported):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    with pytest.raises(ValueError, match="update-weight-transfer-mode broadcast or disk-delta"):
+        validate_torchtitan_args(_args(**unsupported))
 
 
 def test_gpu_validation_ignores_the_tpu_limits(monkeypatch):

@@ -5,6 +5,7 @@ from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config
 
 from miles import platforms
 from miles.backends.fsdp_utils.arguments import validate_platform_args
+from miles.platforms.neuron import NeuronPlatform
 from miles.platforms.xpu import XpuPlatform
 
 
@@ -13,6 +14,13 @@ def on_xpu(monkeypatch):
     """The process platform takes the XpuPlatform facts the startup check reads."""
     for fact in ("triton_kernels", "weight_transfer_modes"):
         monkeypatch.setattr(platforms.current_platform, fact, getattr(XpuPlatform, fact))
+
+
+@pytest.fixture
+def on_neuron(monkeypatch):
+    """The process platform takes the NeuronPlatform facts the startup check reads."""
+    for fact in ("triton_kernels", "weight_transfer_modes"):
+        monkeypatch.setattr(platforms.current_platform, fact, getattr(NeuronPlatform, fact))
 
 
 def _args(**overrides) -> Namespace:
@@ -56,3 +64,30 @@ def test_an_xpu_fsdp_launch_is_refused_while_its_arguments_are_parsed(on_xpu):
     with pytest.raises(ValueError, match="on .* use --log-probs-backend torch"):
         parse_fsdp_test_config("--log-probs-backend", "fused")
     parse_fsdp_test_config()
+
+
+@pytest.mark.parametrize("mode", ["broadcast", "disk-delta"])
+def test_neuron_takes_the_weight_sync_modes_that_cross_no_device_group(on_neuron, mode):
+    """broadcast sends host tensors over the gloo weight-sync group; disk-delta goes through a checkpoint on disk."""
+    validate_platform_args(_args(update_weight_transfer_mode=mode))
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        dict(update_weight_transfer_mode="broadcast_packed"),
+        dict(update_weight_transfer_mode="p2p"),
+        dict(colocate=True),
+    ],
+)
+def test_neuron_refuses_the_other_weight_sync_modes(on_neuron, unsupported):
+    with pytest.raises(ValueError, match="update-weight-transfer-mode broadcast or disk-delta"):
+        validate_platform_args(_args(**unsupported))
+
+
+def test_a_neuron_fsdp_launch_with_the_broadcast_weight_sync_passes_while_its_arguments_are_parsed(on_neuron):
+    """broadcast is the default mode, so an FSDP launch on Neuron that names no mode is accepted too."""
+    parse_fsdp_test_config()
+    parse_fsdp_test_config("--update-weight-transfer-mode", "broadcast")
+    with pytest.raises(ValueError, match="update-weight-transfer-mode broadcast or disk-delta"):
+        parse_fsdp_test_config("--colocate")
