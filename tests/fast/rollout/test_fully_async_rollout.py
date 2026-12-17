@@ -7,6 +7,7 @@ register_cpu_ci(est_time=10, suite="stage-b-cpu", labels=["fully-async"])
 
 import argparse
 import asyncio
+import gc
 import logging
 from argparse import Namespace
 from collections import deque
@@ -25,7 +26,14 @@ import miles.rollout.fully_async_data_buffer as data_buffer
 import miles.rollout.fully_async_rollout as fully_async
 import miles.rollout.inference_rollout.inference_rollout_common as rollout_common
 from miles.backends.megatron_utils.megatron_config import resolve_megatron_config
-from miles.rollout.base_types import BaseRolloutFn, RolloutFnConstructorInput, RolloutFnEvalInput, RolloutFnTrainInput
+from miles.rollout.base_types import (
+    BaseRolloutFn,
+    GenerateFnInput,
+    GenerateFnOutput,
+    RolloutFnConstructorInput,
+    RolloutFnEvalInput,
+    RolloutFnTrainInput,
+)
 from miles.rollout.filter_hub.base_types import FilterOutput
 from miles.rollout.inference_rollout.inference_rollout_common import GenerateState
 from miles.utils.audit_utils.event_logger.logger import EventLogger, read_events, set_event_logger
@@ -112,6 +120,8 @@ def make_args(**overrides) -> Namespace:
         async_data_buffer_selection="fifo",
         async_unused_samples_handler="drop",
         custom_async_data_buffer_path=None,
+        custom_agent_function_path=None,
+        rollout_dataset_agent_functions=[],
         enable_sample_ownership_checker=False,
         custom_async_data_buffer_path_per_model=None,
         megatron_config=None,
@@ -1470,6 +1480,283 @@ class TestDisposal:
 
         assert fn._worker.cancelled()
 
+    async def test_disposing_ends_the_groups_in_flight_before_it_returns(self, monkeypatch):
+        """The final audit and store sweep follow disposal, so a group that outlives it writes behind them."""
+        release = asyncio.Event()
+
+        async def blocking_generate(state, group, sampling_params, evaluation=False, sample_done_callback=None):
+            await release.wait()
+            return group
+
+        fn = make_fn(monkeypatch, make_args(rollout_batch_size=2), FakeDataSource(), generate=blocking_generate)
+        step = asyncio.create_task(fn(train_input(rollout_id=0)))
+        await _settle()
+        in_flight = list(fn._running_tasks)
+        assert len(in_flight) == 2
+        assert not any(x.task.done() for x in in_flight)
+
+        await asyncio.wait_for(fn.dispose(), timeout=5)
+
+        assert [x.task.done() for x in in_flight] == [True, True]
+        # still registered as running, so a save would hand them to a restore as retries
+        assert fn._running_tasks == in_flight
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(step, timeout=5)
+
+    async def test_no_generate_call_starts_once_disposal_has_returned(self, monkeypatch):
+        """A sample still queued for an engine slot would otherwise send its request after the run was torn down."""
+        generate = _GatedSampleGenerate()
+        monkeypatch.setattr(rollout_common, "router_routes_by_key", lambda args: False)
+        args = make_args(
+            rollout_batch_size=2, partial_rollout=False, mask_offpolicy_in_partial_rollout=False, group_rm=False
+        )
+        prompt_groups = [make_group(index, status=Sample.Status.PENDING) for index in (1, 2)]
+        # The real fan-out: two samples hold the two engine slots, the other two wait for one.
+        fn = make_fn(
+            monkeypatch, args, FakeDataSource(scripted=prompt_groups), generate=rollout_common.generate_and_rm_group
+        )
+        fn.state.generate_function = generate
+        step = asyncio.create_task(fn(train_input(rollout_id=0)))
+        await _settle()
+        assert len(generate.started) == 2
+
+        await asyncio.wait_for(fn.dispose(), timeout=5)
+        generate.release.set()
+        await _settle()
+
+        assert len(generate.started) == 2
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(step, timeout=5)
+
+    async def test_disposing_after_the_producer_died_ends_the_groups_it_left_in_flight(self, monkeypatch):
+        """A dead producer collects nothing, so the groups it left behind have nobody else to end them."""
+        release = asyncio.Event()
+
+        async def generate(state, group, sampling_params, evaluation=False, sample_done_callback=None):
+            if group[0].group_index == 1:
+                raise RuntimeError("generation exploded")
+            await release.wait()
+            return group
+
+        source = FakeDataSource(scripted=[make_group(1), make_group(2)])
+        fn = make_fn(monkeypatch, make_args(rollout_batch_size=2), source, generate=generate)
+        step = asyncio.create_task(fn(train_input(rollout_id=0)))
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(step, timeout=5)
+        assert isinstance(fn._worker.exception(), RuntimeError)
+        assert [x.task.done() for x in fn._running_tasks] == [True, False]
+
+        await asyncio.wait_for(fn.dispose(), timeout=5)
+
+        assert [x.task.done() for x in fn._running_tasks] == [True, True]
+
+    async def test_disposing_settles_the_agent_abort_hook_once_the_groups_have_ended(self, monkeypatch):
+        """A trial an agent function handed to its own backend asks the engines on after its group was cancelled."""
+        release = asyncio.Event()
+        hook_calls: list[tuple[bool, list[bool]]] = []
+
+        async def blocking_generate(state, group, sampling_params, evaluation=False, sample_done_callback=None):
+            await release.wait()
+            return group
+
+        async def abort_hook(args) -> None:
+            # the hook's request to the agent's backend takes a turn of the loop
+            await asyncio.sleep(0)
+            hook_calls.append((args is fn.args, [x.task.done() for x in fn._running_tasks]))
+
+        monkeypatch.setattr(fully_async, "call_agent_abort_hook", abort_hook, raising=False)
+        fn = make_fn(monkeypatch, make_args(rollout_batch_size=2), FakeDataSource(), generate=blocking_generate)
+        step = asyncio.create_task(fn(train_input(rollout_id=0)))
+        await _settle()
+        assert len(fn._running_tasks) == 2
+
+        await asyncio.wait_for(fn.dispose(), timeout=5)
+
+        assert hook_calls == [(True, [True, True])]
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(step, timeout=5)
+
+    async def test_an_agent_abort_hook_that_fails_does_not_hide_the_disposal(self, monkeypatch, caplog):
+        """The groups ended before the hook ran; its failure is logged, as an engine that cannot be told to abort."""
+        release = asyncio.Event()
+
+        async def blocking_generate(state, group, sampling_params, evaluation=False, sample_done_callback=None):
+            await release.wait()
+            return group
+
+        async def failing_hook(args) -> None:
+            raise RuntimeError("the agent server is gone")
+
+        monkeypatch.setattr(fully_async, "call_agent_abort_hook", failing_hook, raising=False)
+        fn = make_fn(monkeypatch, make_args(rollout_batch_size=2), FakeDataSource(), generate=blocking_generate)
+        step = asyncio.create_task(fn(train_input(rollout_id=0)))
+        await _settle()
+        in_flight = list(fn._running_tasks)
+
+        with caplog.at_level(logging.WARNING, logger=fully_async.__name__):
+            await asyncio.wait_for(fn.dispose(), timeout=5)
+
+        assert [x.task.done() for x in in_flight] == [True, True]
+        assert "the agent server is gone" in caplog.text
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(step, timeout=5)
+
+    async def test_an_agent_abort_hook_that_never_returns_does_not_hold_the_disposal(self, monkeypatch, caplog):
+        """The final audit and store sweep follow disposal; a backend that takes the flush and never answers must
+        not keep them from running."""
+        release = asyncio.Event()
+        hook_started = asyncio.Event()
+
+        async def blocking_generate(state, group, sampling_params, evaluation=False, sample_done_callback=None):
+            await release.wait()
+            return group
+
+        async def hook_that_never_returns(args) -> None:
+            hook_started.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(fully_async, "call_agent_abort_hook", hook_that_never_returns, raising=False)
+        monkeypatch.setattr(fully_async, "_DISPOSE_STEP_TIMEOUT_SECONDS", 0.05, raising=False)
+        fn = make_fn(monkeypatch, make_args(rollout_batch_size=2), FakeDataSource(), generate=blocking_generate)
+        step = asyncio.create_task(fn(train_input(rollout_id=0)))
+        await _settle()
+        in_flight = list(fn._running_tasks)
+
+        with caplog.at_level(logging.WARNING, logger=fully_async.__name__):
+            disposal = asyncio.ensure_future(fn.dispose())
+            await asyncio.wait({disposal}, timeout=2)
+            held_by_the_hook = not disposal.done()
+            disposal.cancel()
+            await asyncio.gather(disposal, return_exceptions=True)
+
+        assert hook_started.is_set()
+        assert not held_by_the_hook
+        assert not disposal.cancelled() and disposal.exception() is None
+        assert [x.task.done() for x in in_flight] == [True, True]
+        assert "did not confirm" in caplog.text
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(step, timeout=5)
+
+    async def test_an_agent_abort_hook_that_ignores_its_cancellation_does_not_hold_the_disposal(self, monkeypatch):
+        """Waiting for a cancelled hook to end would hand the disposal to a hook that goes on after its cancel."""
+        release = asyncio.Event()
+        hook_started = asyncio.Event()
+        hook_released = asyncio.Event()
+
+        async def blocking_generate(state, group, sampling_params, evaluation=False, sample_done_callback=None):
+            await release.wait()
+            return group
+
+        async def hook_that_ignores_its_cancellation(args) -> None:
+            hook_started.set()
+            while not hook_released.is_set():
+                try:
+                    await hook_released.wait()
+                except asyncio.CancelledError:
+                    pass
+
+        monkeypatch.setattr(fully_async, "call_agent_abort_hook", hook_that_ignores_its_cancellation, raising=False)
+        monkeypatch.setattr(fully_async, "_DISPOSE_STEP_TIMEOUT_SECONDS", 0.05, raising=False)
+        fn = make_fn(monkeypatch, make_args(rollout_batch_size=2), FakeDataSource(), generate=blocking_generate)
+        step = asyncio.create_task(fn(train_input(rollout_id=0)))
+        await _settle()
+
+        disposal = asyncio.ensure_future(fn.dispose())
+        await asyncio.wait({disposal}, timeout=2)
+        held_by_the_hook = not disposal.done()
+        hook_released.set()
+        await asyncio.wait_for(disposal, timeout=5)
+
+        assert hook_started.is_set()
+        assert not held_by_the_hook
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(step, timeout=5)
+
+    async def test_a_group_that_ignores_its_cancellation_does_not_hold_the_disposal(self, monkeypatch, caplog):
+        """An agent function may catch the cancellation and go on to its reward; the final audit and store sweep,
+        and the agent abort hook, must not wait for it without a bound."""
+        release = asyncio.Event()
+        hook_calls: list[tuple[bool, list[bool]]] = []
+
+        async def generate_that_ignores_its_cancellation(
+            state, group, sampling_params, evaluation=False, sample_done_callback=None
+        ):
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    pass
+            return group
+
+        async def abort_hook(args) -> None:
+            hook_calls.append((args is fn.args, [x.task.done() for x in fn._running_tasks]))
+
+        monkeypatch.setattr(fully_async, "call_agent_abort_hook", abort_hook, raising=False)
+        monkeypatch.setattr(fully_async, "_DISPOSE_STEP_TIMEOUT_SECONDS", 0.05, raising=False)
+        fn = make_fn(
+            monkeypatch,
+            make_args(rollout_batch_size=2),
+            FakeDataSource(),
+            generate=generate_that_ignores_its_cancellation,
+        )
+        step = asyncio.create_task(fn(train_input(rollout_id=0)))
+        await _settle()
+        in_flight = list(fn._running_tasks)
+        assert len(in_flight) == 2
+
+        with caplog.at_level(logging.WARNING, logger=fully_async.__name__):
+            disposal = asyncio.ensure_future(fn.dispose())
+            await asyncio.wait({disposal}, timeout=2)
+            held_by_the_groups = not disposal.done()
+            release.set()
+            await asyncio.wait_for(disposal, timeout=5)
+
+        assert not held_by_the_groups
+        assert "2 rollout groups did not end" in caplog.text
+        # the hook still ran, while both groups were running
+        assert hook_calls == [(True, [False, False])]
+        await asyncio.gather(*[x.task for x in in_flight])
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(step, timeout=5)
+
+    async def test_a_group_that_fails_while_it_is_cancelled_leaves_no_unretrieved_exception(self, monkeypatch):
+        """Disposal is the last reader of a group task, so an exception it does not retrieve is reported by asyncio
+        when the task is collected."""
+        release = asyncio.Event()
+        unretrieved: list[str] = []
+
+        async def generate_that_fails_in_its_cleanup(
+            state, group, sampling_params, evaluation=False, sample_done_callback=None
+        ):
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                raise RuntimeError("cleanup failed") from None
+            return group
+
+        fn = make_fn(
+            monkeypatch, make_args(rollout_batch_size=2), FakeDataSource(), generate=generate_that_fails_in_its_cleanup
+        )
+        step = asyncio.create_task(fn(train_input(rollout_id=0)))
+        await _settle()
+        assert len(fn._running_tasks) == 2
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda loop, context: unretrieved.append(context["message"]))
+        try:
+            await asyncio.wait_for(fn.dispose(), timeout=5)
+
+            # done and not cancelled: each group ended with its own error, which this test must not retrieve
+            assert [(x.task.done(), x.task.cancelled()) for x in fn._running_tasks] == [(True, False), (True, False)]
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(step, timeout=5)
+            # asyncio reports an unretrieved exception when its task is freed: drop every reference to the groups
+            del fn, step
+            gc.collect()
+        finally:
+            loop.set_exception_handler(None)
+
+        assert unretrieved == []
+
     async def test_disposing_cancels_a_step_that_is_waiting_for_groups(self, monkeypatch):
         """A run whose producer is parked when it ends must not leave the waiting step there forever."""
         args = make_args(rollout_batch_size=1, custom_async_data_buffer_path=f"{__name__}.WedgedBuffer")
@@ -1676,6 +1963,20 @@ class _GatedGenerate:
         self.open = True
         for gate in self.gates:
             gate.set()
+
+
+class _GatedSampleGenerate:
+    """A generate function whose calls stay open until released, as a request does until its engine answers."""
+
+    def __init__(self) -> None:
+        self.started: list[int] = []
+        self.release = asyncio.Event()
+
+    async def __call__(self, input: GenerateFnInput) -> GenerateFnOutput:
+        self.started.append(input.sample.index)
+        await self.release.wait()
+        input.sample.status = Sample.Status.COMPLETED
+        return GenerateFnOutput(samples=input.sample)
 
 
 class _RecordingScheduler:

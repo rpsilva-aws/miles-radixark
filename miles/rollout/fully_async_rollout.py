@@ -53,11 +53,16 @@ from miles.rollout.inference_rollout.inference_rollout_eval import run_eval_data
 from miles.rollout.submission_scheduler import make_submission_scheduler
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
 from miles.utils.function_registry import load_function
+from miles.utils.hot_restart import TAKE_OVER_GATE_TIMEOUT_SECONDS
+from miles.utils.misc import call_agent_abort_hook
 from miles.utils.output_store.dropped import record_dropped_samples
 from miles.utils.simple_checkpointer import load_simple_checkpoint, save_simple_checkpoint
 from miles.utils.types import Sample
 
 logger = logging.getLogger(__name__)
+
+# each wait of dispose is this long at most: the bound the take-over of a hot restart gives the agent abort hook
+_DISPOSE_STEP_TIMEOUT_SECONDS = TAKE_OVER_GATE_TIMEOUT_SECONDS
 
 
 class FullyAsyncRolloutFn(BaseRolloutFn):
@@ -123,6 +128,31 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         if (worker := self._worker) is None:
             return
         await _end_worker(worker)
+        # the worker has ended and no other task collects a group, so dispose ends every group in flight
+        groups = [x.task for x in self._running_tasks]
+        for group in groups:
+            group.cancel()
+        if still_running := await _wait_bounded(groups):
+            # the executor's final audit and store sweep follow this dispose and must still run
+            logger.warning(
+                f"{len(still_running)} rollout groups did not end within {_DISPOSE_STEP_TIMEOUT_SECONDS:g}s of their "
+                "cancellation while the fully-async rollout was disposed: they still run and may still send requests"
+            )
+        # a trial that an agent function handed to its own backend outlives its group: the abort hook stops it
+        hook = asyncio.create_task(call_agent_abort_hook(self.args))
+        try:
+            timed_out = await _wait_bounded([hook])
+        finally:
+            # not awaited, so a hook that ignores its cancellation cannot hold dispose
+            hook.cancel()
+        if timed_out:
+            logger.warning(
+                f"Agent abort hook did not return within {_DISPOSE_STEP_TIMEOUT_SECONDS:g}s while the "
+                "fully-async rollout was disposed: the agent's backend did not confirm that its trials stopped, so "
+                "they may still send completion requests"
+            )
+        elif not hook.cancelled() and (error := hook.exception()) is not None:
+            logger.warning("Agent abort hook failed while the fully-async rollout was disposed", exc_info=error)
 
     async def _call_eval(self, input: RolloutFnEvalInput) -> RolloutFnOutput:
         if input.generate_state is not None:
@@ -334,3 +364,14 @@ def _copy_and_reset_for_retry(prompt_group: list[Sample]) -> list[Sample]:
 async def _end_worker(worker: asyncio.Task) -> None:
     worker.cancel()
     await asyncio.wait({worker})
+
+
+async def _wait_bounded(tasks: list[asyncio.Task]) -> set[asyncio.Task]:
+    """Wait for the tasks for one dispose step at most; return those that still run, which nothing awaits."""
+    if not tasks:
+        return set()
+    done, pending = await asyncio.wait(tasks, timeout=_DISPOSE_STEP_TIMEOUT_SECONDS)
+    for task in done:
+        if not task.cancelled():
+            task.exception()  # retrieved here, so asyncio does not report it as never retrieved
+    return pending
