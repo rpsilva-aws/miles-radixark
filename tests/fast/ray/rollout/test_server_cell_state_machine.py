@@ -131,7 +131,7 @@ def cell_env(monkeypatch):
     """Stub out everything the cell reaches over the network, and record the calls."""
     _RecordingApiClient.calls = []
     activated: list[str] = []
-    health: dict[str, bool] = {"ready": True}
+    health: dict[str, bool] = {"ready": True, "paused": False}
 
     async def _activate(gate_url: str) -> None:
         activated.append(gate_url)
@@ -142,8 +142,13 @@ def cell_env(monkeypatch):
     async def _probe(server_url: str, api_key, timeout: float = 5.0) -> bool:
         return health["ready"]
 
+    async def _probe_paused(server_url: str, api_key, timeout: float = 5.0) -> bool:
+        health["paused_probes"] = health.get("paused_probes", 0) + 1
+        return health["paused"]
+
     monkeypatch.setattr(server_cell_module, "activate_launch_gate", _activate)
     monkeypatch.setattr(server_cell_module, "probe_server_healthy", _probe)
+    monkeypatch.setattr(server_cell_module, "probe_server_paused", _probe_paused)
     monkeypatch.setattr(server_cell_module, "SGLangApiClient", _RecordingApiClient)
     monkeypatch.setattr(ServerCell, "_compute_addr_info", _compute_addr_info)
 
@@ -741,6 +746,160 @@ def _pretend_started_long_ago(cell: ServerCell) -> None:
     cell._state = cell._state.model_copy(
         update=dict(start_time=time.monotonic() - server_cell_module.INITIALIZING_TIMEOUT_SECONDS - 1.0)
     )
+
+
+class TestAPauseAnEarlierSyncLeft:
+    """A cell takes an engine that a failed weight sync left paused, only when the run did not launch the engine."""
+
+    _EXTERNAL = dict(rollout_external=True)
+
+    @pytest.fixture
+    def paused_engine(self, cell_env):
+        cell_env["health"].update(ready=False, paused=True)
+        return cell_env["health"]
+
+    async def test_a_cell_awaiting_its_first_weight_update_takes_a_paused_engine_as_it_is(self, paused_engine):
+        """The cell does not resume the engine: its first weight update does, once every weight is written."""
+        cell = _make_cell(args_overrides=self._EXTERNAL)
+        await cell.init()
+
+        await cell.tick()
+
+        assert isinstance(cell._state, StatePendingWeights)
+        assert not cell.is_serving
+        assert paused_engine["paused"]
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            dict(meta=dict(update_weights=False)),
+            dict(args=dict(debug_rollout_only=True)),
+            dict(args=dict(debug_skip_weight_update=True)),
+            dict(args=dict(debug_train_only=True)),
+            dict(args=dict(lora_rank=8)),
+            dict(args=dict(sglang_speculative_algorithm="EAGLE")),
+            dict(args=dict(colocate=True)),
+            dict(meta=dict(needs_offload=True)),
+            dict(args=dict(check_weight_update_equal=True)),
+            dict(args=dict(rollout_external=False)),
+        ],
+        ids=[
+            "frozen",
+            "debug-rollout-only",
+            "debug-skip-weight-update",
+            "debug-train-only",
+            "lora-rollout",
+            "speculative-without-mtp-training",
+            "colocated-run",
+            "offloading",
+            "weight-update-checker",
+            "launched-by-this-run",
+        ],
+    )
+    async def test_a_cell_that_cannot_take_an_engine_as_it_is_never_takes_a_paused_engine(
+        self, paused_engine, cell_env, overrides
+    ):
+        """Each id is one term of ``_may_take_a_paused_engine``: the cell keeps waiting for the engine."""
+        router = _RecordingRouterApiClient()
+        cell = _make_cell(
+            router=router, args_overrides=self._EXTERNAL | overrides.get("args", {}), **overrides.get("meta", {})
+        )
+        await cell.init()
+
+        await cell.tick()
+        await cell.tick()
+
+        assert cell.is_initializing
+        assert router.calls == []
+        assert cell_env["memory_calls"] == []
+
+    async def test_a_lora_run_that_syncs_full_weights_still_takes_a_paused_engine(self, paused_engine):
+        """Under --lora-train-only the rollout side serves the base model, and every update rewrites all of it."""
+        cell = _make_cell(args_overrides=dict(lora_rank=8, lora_train_only=True, **self._EXTERNAL))
+        await cell.init()
+
+        await cell.tick()
+
+        assert isinstance(cell._state, StatePendingWeights)
+        assert paused_engine["paused"]
+
+    async def test_a_taken_engine_is_not_health_checked_until_its_first_update_resumes_it(self, paused_engine):
+        """A paused engine never answers /health_generate, and by default one failed probe marks the cell unhealthy."""
+        cell = _make_cell(args_overrides=self._EXTERNAL)
+        await cell.init()
+        await cell.tick()
+        assert isinstance(cell._state, StatePendingWeights)
+
+        assert not cell._get_health_checker_active_and_epoch().active
+
+        await cell.mark_weights_ready()
+
+        assert cell.is_serving
+        assert cell._get_health_checker_active_and_epoch().active
+
+    async def test_a_cell_whose_engine_generates_is_health_checked_while_it_awaits_weights(self, cell_env):
+        """Only a taken paused engine is left alone; an engine that answers the probe is checked as before."""
+        cell = _make_cell(args_overrides=self._EXTERNAL)
+        await cell.init()
+        await cell.tick()
+
+        assert isinstance(cell._state, StatePendingWeights)
+        assert cell._get_health_checker_active_and_epoch().active
+
+    async def test_a_speculative_run_that_trains_its_draft_still_takes_a_paused_engine(self, paused_engine):
+        """Under --enable-mtp-training every update rewrites the draft as well as the target."""
+        cell = _make_cell(
+            args_overrides=dict(sglang_speculative_algorithm="EAGLE", enable_mtp_training=True, **self._EXTERNAL)
+        )
+        await cell.init()
+
+        await cell.tick()
+
+        assert isinstance(cell._state, StatePendingWeights)
+        assert paused_engine["paused"]
+
+    async def test_an_engine_that_neither_generates_nor_reports_a_pause_is_still_starting(self, cell_env):
+        """A loading engine answers neither probe, and the cell probes it again in the next tick."""
+        cell_env["health"].update(ready=False, paused=False)
+        cell = _make_cell(args_overrides=self._EXTERNAL)
+        await cell.init()
+
+        await cell.tick()
+
+        assert cell.is_initializing
+
+    async def test_a_ready_engine_is_not_asked_whether_it_is_paused(self, cell_env):
+        """A tick whose startup probe passes pays no extra request."""
+        cell = _make_cell(args_overrides=self._EXTERNAL)
+        await cell.init()
+
+        await cell.tick()
+
+        assert isinstance(cell._state, StatePendingWeights)
+        assert "paused_probes" not in cell_env["health"]
+
+    async def test_an_engine_this_run_launched_is_never_asked_whether_it_is_paused(self, paused_engine):
+        """The first generation of a launched engine can exceed the health-check timeout, and would read as paused."""
+        cell = _make_cell()
+        await cell.init()
+
+        await cell.tick()
+        await cell.tick()
+
+        assert cell.is_initializing
+        assert "paused_probes" not in paused_engine
+
+    async def test_an_external_engine_that_is_not_ready_is_asked_once_in_each_tick(self, cell_env):
+        """The second probe is what the takeover adds to a tick, and only for an engine the run did not launch."""
+        cell_env["health"].update(ready=False, paused=False)
+        cell = _make_cell(args_overrides=self._EXTERNAL)
+        await cell.init()
+
+        await cell.tick()
+        await cell.tick()
+
+        assert cell.is_initializing
+        assert cell_env["health"]["paused_probes"] == 2
 
 
 class TestInitializingDeadline:

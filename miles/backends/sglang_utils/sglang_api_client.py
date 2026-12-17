@@ -55,6 +55,25 @@ async def probe_server_healthy(server_url: str, api_key: str | None, timeout: fl
         return False
 
 
+async def probe_server_paused(server_url: str, api_key: str | None, timeout: float = 5.0) -> bool:
+    """Whether the server is past its startup but holds generation, as a failed weight update leaves it.
+
+    /ready answers 503 and /health_generate times out. A hung server flagged unhealthy reads as paused too."""
+    client = GeneralHttpClientProvider.client()
+    headers = _compute_headers(api_key)
+    try:
+        ready = await client.get(f"{server_url}/ready", headers=headers, timeout=timeout)
+        if ready.status_code != 503:
+            return False
+        try:
+            await client.get(f"{server_url}/health_generate", headers=headers, timeout=timeout)
+        except httpx.ReadTimeout:
+            return True
+        return False
+    except (httpx.HTTPError, OSError):
+        return False
+
+
 async def wait_server_healthy(server_url, api_key):
     headers = _compute_headers(api_key)
 

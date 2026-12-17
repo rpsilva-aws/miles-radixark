@@ -5,6 +5,7 @@ from argparse import Namespace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
@@ -353,6 +354,83 @@ class TestFinalizationFailure:
             _run(updater)
 
         updater.protocol.after_engines_resumed.assert_not_called()
+
+
+class _SessionEngine:
+    """An engine under SGLang's session rules (a refusal is an HTTP 400); ``faults`` makes the next calls fail."""
+
+    def __init__(self, index: int, log: list[tuple[int, str]]) -> None:
+        self.index = index
+        self.log = log
+        self.paused = False
+        self.session_open = False
+        self.version = "0"
+        self.faults: dict[str, int] = {}
+
+    def _enter(self, name: str) -> None:
+        self.log.append((self.index, name))
+        if self.faults.get(name, 0) > 0:
+            self.faults[name] -= 1
+            raise httpx.ConnectError(f"{name} lost on engine {self.index}")
+
+    def _refuse(self, message: str) -> None:
+        request = httpx.Request("POST", f"http://engine-{self.index}")
+        raise httpx.HTTPStatusError(
+            message, request=request, response=httpx.Response(400, request=request, text=message)
+        )
+
+    async def pause_generation(self, mode: str = "retract"):
+        self._enter("pause_generation")
+        self.paused = True
+
+    async def flush_cache(self):
+        self._enter("flush_cache")
+
+    async def begin_weight_update(self, selector: str = "all", sync_base: bool = True):
+        self._enter("begin_weight_update")
+        if self.session_open:
+            self._refuse("a weight-update session is already open; call end_weight_update() first")
+        self.session_open = True
+        return {"success": True, "message": "Success"}
+
+    async def end_weight_update(self, expected_lora_checksums=None):
+        self._enter("end_weight_update")
+        if not self.session_open:
+            self._refuse("no weight-update session is open; call begin_weight_update() first")
+        self.session_open = False
+        return {"success": True, "message": "Success"}
+
+    async def update_weight_version(self, weight_version: str):
+        self._enter("update_weight_version")
+        self.version = weight_version
+
+    async def continue_generation(self):
+        self._enter("continue_generation")
+        self.paused = False
+
+
+def _make_session_engines(log: list[tuple[int, str]]) -> list[_SessionEngine]:
+    return [_SessionEngine(index, log) for index in range(_ENGINE_COUNT)]
+
+
+def _make_driver(
+    engines: list[_SessionEngine], *, bucket_fault: list[int] | None = None, weight_update_ft: bool = False
+) -> WeightUpdater:
+    """A driver of these engines. Each sync sends one bucket; the write fails while ``bucket_fault`` holds a count."""
+    updater = _make_updater(engines, weight_update_ft=weight_update_ft)
+    updater._hf_weight_iterator.iter_hf_weights.side_effect = lambda *args, **kwargs: iter([[("w", object())]])
+    faults = bucket_fault if bucket_fault is not None else [0]
+
+    def send_bucket(bucket) -> None:
+        if faults[0] > 0:
+            faults[0] -= 1
+            raise RuntimeError("the bucket write failed")
+        for engine in engines:
+            if not updater.protocol.cell_updaters_of_cell_id[f"cell-{engine.index}"].is_errored:
+                assert engine.session_open, f"engine {engine.index} got a bucket outside a session"
+
+    updater.protocol.send_bucket = MagicMock(side_effect=send_bucket)
+    return updater
 
 
 @pytest.mark.parametrize(

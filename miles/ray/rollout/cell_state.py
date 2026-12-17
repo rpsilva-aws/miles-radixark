@@ -18,6 +18,8 @@ class StateInitializing(FrozenStrictBaseModel):
 
 class StatePendingWeights(FrozenStrictBaseModel):
     addr_info: CellAddrInfo
+    # the cell took an engine a failed sync left paused: no generation probe until its first weight update resumes it
+    engine_paused: bool = False
 
 
 class StateServing(FrozenStrictBaseModel):

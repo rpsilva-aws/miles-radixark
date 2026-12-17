@@ -10,8 +10,14 @@ import httpx
 from pydantic import Field
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 
-from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, WorkerType, probe_server_healthy
+from miles.backends.sglang_utils.sglang_api_client import (
+    SGLangApiClient,
+    WorkerType,
+    probe_server_healthy,
+    probe_server_paused,
+)
 from miles.backends.sglang_utils.sglang_engine import build_server_url
+from miles.backends.training_utils.weight_update.selector import weight_update_selector
 from miles.ray.rollout.cell_state import (
     CellAddrInfo,
     CellState,
@@ -32,7 +38,7 @@ from miles.utils.ft_utils.health_checker import (
     SimpleHealthChecker,
     SimpleHealthCheckerConfig,
 )
-from miles.utils.lora.utils import lora_base_cpu_backup_enabled
+from miles.utils.lora.utils import lora_base_cpu_backup_enabled, lora_rollout_enabled
 from miles.utils.pydantic_utils import FrozenStrictBaseModel
 from miles.utils.retry_utils import retry_until_deadline
 from miles.utils.workers.launch_gate import GATE_PORT_NAME, activate_launch_gate
@@ -91,7 +97,9 @@ class ServerCell:
 
     def _get_health_checker_active_and_epoch(self) -> ActiveAndEpoch:
         controller_active_and_epoch = self.health_checker_activeness()
-        cell_active = isinstance(self._state, (StatePendingWeights, StateServing))
+        # an engine taken paused never answers /health_generate, so it is probed only once an update resumed it
+        engine_paused = isinstance(self._state, StatePendingWeights) and self._state.engine_paused
+        cell_active = isinstance(self._state, (StatePendingWeights, StateServing)) and not engine_paused
         return ActiveAndEpoch(
             active=cell_active and controller_active_and_epoch.active, epoch=controller_active_and_epoch.epoch
         )
@@ -216,8 +224,17 @@ class ServerCell:
 
     async def _tick_when_initializing(self) -> None:
         addr_info = self._state.addr_info
+        engine_paused = False
         if not await self._probe_startup_health(addr_info):
-            return
+            if not self._may_take_a_paused_engine or not await probe_server_paused(
+                server_url=addr_info.server_url, api_key=self.meta.sglang_api_key
+            ):
+                return
+            engine_paused = True
+            # the startup probe the paused engine will not answer is not waited for again
+            if self._startup_probe is not None:
+                self._startup_probe.cancel()
+                self._startup_probe = None
 
         if self.args.check_weight_update_equal and self.meta.update_weights:
             await self.check_weights(
@@ -237,7 +254,7 @@ class ServerCell:
                 await api_client.release_memory_occupation()
                 await api_client.resume_memory_occupation(tags=[GPU_MEMORY_TYPE_WEIGHTS])
 
-        serve_without_weight_update: bool = not self.meta.update_weights or self.args.debug_rollout_only
+        serve_without_weight_update = self._serves_without_weight_update
         if not serve_without_weight_update and self.args.check_weight_update_equal:
             await self.check_weights(
                 action="reset_tensors",
@@ -249,7 +266,11 @@ class ServerCell:
         if serve_without_weight_update:
             await self._register_with_router(addr_info=addr_info)
 
-        self._change_state("mark_pending_weights", StateInitializing, StatePendingWeights(addr_info=addr_info))
+        self._change_state(
+            "mark_pending_weights",
+            StateInitializing,
+            StatePendingWeights(addr_info=addr_info, engine_paused=engine_paused),
+        )
 
         if serve_without_weight_update:
             self._mark_serving()
@@ -272,6 +293,38 @@ class ServerCell:
             return False
         probe, self._startup_probe = self._startup_probe, None
         return probe.result()
+
+    @property
+    def _serves_without_weight_update(self) -> bool:
+        return not self.meta.update_weights or self.args.debug_rollout_only
+
+    @property
+    def _may_take_a_paused_engine(self) -> bool:
+        """Whether the cell may take an engine that a failed sync left paused, as it is. Only an engine this run did
+        not launch, whose first weight update rewrites every weight and resumes it, and that startup leaves alone
+        until then. Otherwise the cell waits until its startup deadline, as before, and the engine needs a restart."""
+        # an engine this run launched holds no earlier run's pause, and a slow first generation would read as paused
+        if not self.args.rollout_external:
+            return False
+        first_update_rewrites_and_resumes = not (
+            self._serves_without_weight_update
+            # no update runs, or (on the Megatron backend) none is sent to the engines
+            or self.args.debug_skip_weight_update
+            or self.args.debug_train_only
+            # the update writes only the adapter: a base that an earlier full sync half wrote would be served
+            or lora_rollout_enabled(self.args)
+            # the update leaves out the speculative draft: one that an earlier sync half wrote would be served
+            or weight_update_selector(
+                speculative_algorithm=self.args.sglang.base_args["speculative_algorithm"],
+                enable_mtp_training=self.args.enable_mtp_training,
+            )
+            != "all"
+            # the driver may own the pause, so the update does not resume the engine
+            or self.args.colocate
+        )
+        # releasing the engine's memory, or the checker's baseline snapshot of what the failed sync left
+        startup_leaves_engine_alone = not (self.meta.needs_offload or self.args.check_weight_update_equal)
+        return first_update_rewrites_and_resumes and startup_leaves_engine_alone
 
     async def mark_weights_ready(self, *, weight_version: str | None = None) -> None:
         assert isinstance(self._state, StatePendingWeights), f"{self._state=}"

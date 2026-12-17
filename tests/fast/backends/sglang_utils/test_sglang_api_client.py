@@ -401,6 +401,70 @@ class TestProbeServerHealthy:
         assert rec.calls[0][2]["headers"]["Authorization"] == "Bearer secret"
 
 
+class TestProbeServerPaused:
+    """``probe_server_paused`` tells an engine that a weight sync left paused from one that is still starting."""
+
+    @staticmethod
+    def _install(monkeypatch, *, ready: int, health: int | Exception | None):
+        calls: list[tuple[str, dict]] = []
+
+        class _Client:
+            async def get(self, url, **kwargs):
+                calls.append((url, kwargs))
+                if url.endswith("/ready"):
+                    return _FakeResponse(status_code=ready)
+                if isinstance(health, Exception):
+                    raise health
+                return _FakeResponse(status_code=health)
+
+        monkeypatch.setattr(GeneralHttpClientProvider, "client", lambda: _Client())
+        return calls
+
+    async def test_a_server_that_holds_requests_and_never_answers_the_health_probe_probes_true(self, monkeypatch):
+        """A paused SGLang server answers /ready with 503 and holds /health_generate until it is resumed."""
+        calls = self._install(monkeypatch, ready=503, health=httpx.ReadTimeout("no answer"))
+
+        assert await sglang_api_client.probe_server_paused(server_url=SERVER_URL, api_key="k") is True
+        assert [url for url, _kwargs in calls] == [f"{SERVER_URL}/ready", f"{SERVER_URL}/health_generate"]
+
+    @pytest.mark.parametrize("health", [503, 200])
+    async def test_a_server_that_answers_the_health_probe_probes_false(self, monkeypatch, health):
+        """A starting or exiting server answers 503 at once; one that answers 200 generates."""
+        self._install(monkeypatch, ready=503, health=health)
+
+        assert await sglang_api_client.probe_server_paused(server_url=SERVER_URL, api_key="k") is False
+
+    async def test_a_server_that_takes_requests_probes_false_without_a_health_probe(self, monkeypatch):
+        """A ready server is not paused, and its generation probe is not sent."""
+        calls = self._install(monkeypatch, ready=200, health=None)
+
+        assert await sglang_api_client.probe_server_paused(server_url=SERVER_URL, api_key="k") is False
+        assert [url for url, _kwargs in calls] == [f"{SERVER_URL}/ready"]
+
+    @pytest.mark.parametrize(
+        "error", [httpx.ConnectError("connection refused"), httpx.ReadTimeout("hung"), OSError("no route")]
+    )
+    async def test_a_server_whose_ready_endpoint_cannot_be_read_probes_false(self, monkeypatch, error):
+        """Only a server that answers /ready, and holds the health probe, counts as paused."""
+
+        class _Failing:
+            async def get(self, url, **kwargs):
+                raise error
+
+        monkeypatch.setattr(GeneralHttpClientProvider, "client", lambda: _Failing())
+
+        assert await sglang_api_client.probe_server_paused(server_url=SERVER_URL, api_key="k") is False
+
+    async def test_each_request_is_bounded_and_authenticated(self, monkeypatch):
+        """It runs inside the locked tick sweep, like probe_server_healthy, and must authenticate like it."""
+        calls = self._install(monkeypatch, ready=503, health=httpx.ReadTimeout("no answer"))
+
+        await sglang_api_client.probe_server_paused(server_url=SERVER_URL, api_key="secret", timeout=0.25)
+
+        assert [kwargs["timeout"] for _url, kwargs in calls] == [0.25, 0.25]
+        assert all(kwargs["headers"]["Authorization"] == "Bearer secret" for _url, kwargs in calls)
+
+
 class TestWaitServerHealthy:
     """``wait_server_healthy`` polls until the server answers on health and flush_cache."""
 
