@@ -135,7 +135,10 @@ argument validation and rejects the flag combinations it does not support. A pro
 that can update a subset of rollout cells declares `supports_partial_target = True`, which
 rollout fault tolerance requires. One whose receivers cannot continue under a new sender
 declares `supports_sender_failover = False`, and a failed sync is then not retried from
-another trainer cell. `--colocate`
+another trainer cell. One that takes only the tensors `--hf-checkpoint` stores, under the
+names it stores them, declares `requires_checkpoint_tensor_names = True`, and the FSDP
+backend then leaves out a tied name whose weight the checkpoint stores under another
+name. `--colocate`
 always transfers over CUDA IPC, so it is rejected together with `custom`.
 
 ### Disk-delta publication and activation
