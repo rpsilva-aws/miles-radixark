@@ -54,7 +54,7 @@ def merge_asserting_consistency(a: dict[_K, _V], b: dict[_K, _V]) -> dict[_K, _V
     return a | b
 
 
-async def call_agent_abort_hook(args) -> None:
+async def call_agent_abort_hook(args, *, stop: asyncio.Event | None = None) -> None:
     """Invoke the optional abort hook of every agent function the run can call.
 
     When oversampling collects enough samples, the rollout aborts SGLang, but an
@@ -65,8 +65,12 @@ async def call_agent_abort_hook(args) -> None:
     ``--rollout-data-yaml-config`` dataset's ``custom_agent_function_path`` -- and call it once per
     distinct (module, config).
     Backends that don't expose one are left to drain as before.
+
+    A caller that stops waiting for this call sets ``stop``: no hook starts once it is set.
     """
     for hook_path, abort_hook, agent_function in _agent_function_hooks(args, "abort"):
+        if stop is not None and stop.is_set():
+            return
         try:
             fn_args = compute_custom_function_config(args, agent_function)
             await abort_hook(fn_args)

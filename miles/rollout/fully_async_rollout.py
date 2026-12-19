@@ -18,6 +18,7 @@ rollout engines, pausing producer submissions for the duration of the
 
 import asyncio
 import copy
+import functools
 import logging
 from collections import deque
 from dataclasses import dataclass, replace
@@ -63,6 +64,10 @@ logger = logging.getLogger(__name__)
 
 # each wait of dispose is this long at most: the bound the take-over of a hot restart gives the agent abort hook
 _DISPOSE_STEP_TIMEOUT_SECONDS = TAKE_OVER_GATE_TIMEOUT_SECONDS
+
+# the tasks that dispose left running. The event loop holds a task only weakly: without this owner one that is
+# parked could be collected, and the worker's shutdown, which cancels the tasks the loop knows, would miss it
+_left_running: set[asyncio.Task] = set()
 
 
 class FullyAsyncRolloutFn(BaseRolloutFn):
@@ -129,30 +134,34 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             return
         await _end_worker(worker)
         # the worker has ended and no other task collects a group, so dispose ends every group in flight
-        groups = [x.task for x in self._running_tasks]
-        for group in groups:
-            group.cancel()
-        if still_running := await _wait_bounded(groups):
-            # the executor's final audit and store sweep follow this dispose and must still run
+        if still_running := await _end_tasks([x.task for x in self._running_tasks]):
+            # the executor's final audit and store sweep follow this dispose and must still run; the bound holds
+            # only for a group that ends inside it, not for a cleanup that takes longer or a cancel that is ignored
             logger.warning(
                 f"{len(still_running)} rollout groups did not end within {_DISPOSE_STEP_TIMEOUT_SECONDS:g}s of their "
                 "cancellation while the fully-async rollout was disposed: they still run and may still send requests"
             )
         # a trial that an agent function handed to its own backend outlives its group: the abort hook stops it
-        hook = asyncio.create_task(call_agent_abort_hook(self.args))
+        stop = asyncio.Event()
+        hook = asyncio.create_task(call_agent_abort_hook(self.args, stop=stop))
         try:
-            timed_out = await _wait_bounded([hook])
+            await asyncio.wait({hook}, timeout=_DISPOSE_STEP_TIMEOUT_SECONDS)
         finally:
-            # not awaited, so a hook that ignores its cancellation cannot hold dispose
-            hook.cancel()
-        if timed_out:
+            # also when the caller of dispose is cancelled: hooks that have ended are read, and hooks that still run
+            # are cancelled and not awaited, so that a hook that ignores its cancellation holds neither
+            left_running = not hook.done()
+            if left_running:
+                stop.set()
+                hook.cancel()
+                _leave_running(hook, "The agent abort hook")
+            else:
+                _log_how_the_hooks_ended(hook)
+        if left_running:
             logger.warning(
                 f"Agent abort hook did not return within {_DISPOSE_STEP_TIMEOUT_SECONDS:g}s while the "
                 "fully-async rollout was disposed: the agent's backend did not confirm that its trials stopped, so "
                 "they may still send completion requests"
             )
-        elif not hook.cancelled() and (error := hook.exception()) is not None:
-            logger.warning("Agent abort hook failed while the fully-async rollout was disposed", exc_info=error)
 
     async def _call_eval(self, input: RolloutFnEvalInput) -> RolloutFnOutput:
         if input.generate_state is not None:
@@ -366,12 +375,49 @@ async def _end_worker(worker: asyncio.Task) -> None:
     await asyncio.wait({worker})
 
 
-async def _wait_bounded(tasks: list[asyncio.Task]) -> set[asyncio.Task]:
-    """Wait for the tasks for one dispose step at most; return those that still run, which nothing awaits."""
-    if not tasks:
-        return set()
-    done, pending = await asyncio.wait(tasks, timeout=_DISPOSE_STEP_TIMEOUT_SECONDS)
-    for task in done:
-        if not task.cancelled():
-            task.exception()  # retrieved here, so asyncio does not report it as never retrieved
-    return pending
+async def _end_tasks(tasks: list[asyncio.Task]) -> set[asyncio.Task]:
+    """Cancel the tasks and wait for them for one dispose step at most; return those that still run."""
+    for task in tasks:
+        task.cancel()
+    try:
+        if tasks:
+            await asyncio.wait(tasks, timeout=_DISPOSE_STEP_TIMEOUT_SECONDS)
+    except asyncio.CancelledError:
+        # the caller of dispose was cancelled: asyncio.wait does not pass that on to the tasks that still run
+        for task in tasks:
+            task.cancel()
+        raise
+    finally:
+        # nothing awaits a task after this wait, so its exception is retrieved here, or by a callback if it ends later
+        still_running = {task for task in tasks if not task.done()}
+        for task in tasks:
+            if task in still_running:
+                _leave_running(task, "A rollout group")
+            elif not task.cancelled():
+                task.exception()
+    return still_running
+
+
+def _leave_running(task: asyncio.Task, what: str) -> None:
+    """Hold a task that dispose stops waiting for until it ends, and observe how it ends."""
+    _left_running.add(task)
+    task.add_done_callback(functools.partial(_log_late_failure, what=what))
+
+
+def _log_late_failure(task: asyncio.Task, what: str) -> None:
+    """Release a task that dispose left running; retrieve its exception, and log it when the task failed."""
+    _left_running.discard(task)
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.warning(f"{what} failed after the dispose of the fully-async rollout left it running", exc_info=error)
+
+
+def _log_how_the_hooks_ended(hook: asyncio.Task) -> None:
+    """Retrieve how the agent's abort hooks ended inside the wait of dispose, and log an end that confirmed nothing."""
+    if hook.cancelled():
+        # the audit and the store sweep must still run, so this is logged and the teardown goes on
+        logger.warning(
+            "Agent abort hook ended cancelled while the fully-async rollout was disposed: the agent's backend "
+            "did not confirm that its trials stopped"
+        )
+    elif (error := hook.exception()) is not None:
+        logger.warning("Agent abort hook failed while the fully-async rollout was disposed", exc_info=error)
